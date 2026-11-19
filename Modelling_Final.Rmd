@@ -1,0 +1,3718 @@
+---
+title: "Modelling_2026"
+output: html_document
+date: "2026-10-05"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this (this code with authenticate to your Lab's Big Query project)
+
+```{r authenticate}
+require(bigrquery)
+bq_auth()
+project_id<-'scit1761-ambumicrouse-23'
+```
+
+This chunk will query your Lab's data dictionary to get a description of each table in your arcus dataset
+
+```{r dictionary}
+table_query = "
+
+/* ============================================================
+   COMPLETE CHILDHOOD VACCINATION DATASET
+
+   DATA CUTOFF
+   ------------------------------------------------------------
+   Arcus data available through August 6, 2026.
+
+   ANALYTIC COHORT
+   ------------------------------------------------------------
+   - Child must have an initial primary-care encounter
+     within 0–14 days of birth.
+   - Child must have reached age 2 by August 6, 2026.
+   - Assessment years: 2016 through August 6, 2026.
+   - Corresponding DOB range:
+       January 1, 2013 through August 6, 2024.
+
+   COMPLETE VACCINATION DEFINITION
+   ------------------------------------------------------------
+
+   REQUIRED BY AGE 2:
+
+   DTaP        = dose 4
+   Hepatitis B = dose 3
+   Hib         = minimum 3 doses
+   PCV         = dose 4
+   IPV         = dose 3
+   MMR         = dose 1
+   Varicella   = dose 1
+   Hepatitis A = dose 1
+
+   REQUIRED BY 8 MONTHS:
+
+   Rotavirus   = completed series
+                 current definition = >= 2 doses
+
+   ADDITIONAL REQUIREMENT IF CHILD HAS REACHED AGE 3:
+
+   Hepatitis A = dose 2 by age 3
+
+   IMPORTANT:
+   ------------------------------------------------------------
+   If the child has NOT reached age 3 by August 6, 2026,
+   Hepatitis A dose 2 is NOT DUE and is NOT counted against
+   overall vaccine completion.
+
+   Thus overall completion reflects all vaccines for which
+   the child was age-eligible by the data cutoff.
+   ============================================================ */
+
+
+WITH study_parameters AS (
+
+  SELECT
+    DATE '2015-01-01' AS assessment_start_date,
+    DATE '2026-08-06' AS study_end_date
+),
+
+
+/* ============================================================
+   KEEP ONE GEOSPATIAL RECORD PER PATIENT
+   ============================================================ */
+
+patient_geospatial_one_row AS (
+
+  SELECT
+    pat_id,
+
+    ANY_VALUE(
+      census_tract_geoid_2020
+    ) AS census_tract_geoid_2020
+
+  FROM arcus.patient_geospatial
+
+  WHERE census_tract_geoid_2020 IS NOT NULL
+
+  GROUP BY pat_id
+),
+
+
+/* ============================================================
+   IDENTIFY QUALIFYING BIRTH-VISIT CANDIDATES
+
+   REQUIREMENTS:
+   1. Primary-care encounter within 0–14 days after birth
+   2. Child reached age 2 between:
+        January 1, 2016
+        and August 6, 2026
+   ============================================================ */
+
+birth_visit_candidates AS (
+
+  SELECT
+    e.pat_id,
+
+    p.pat_mrn_id AS patient_mrn,
+
+    DATE(p.dob) AS dob,
+
+
+    /* --------------------------------------------------------
+       ASSESSMENT DATES
+       -------------------------------------------------------- */
+
+    DATE_ADD(
+      DATE(p.dob),
+      INTERVAL 8 MONTH
+    ) AS due_date_8_months,
+
+    DATE_ADD(
+      DATE(p.dob),
+      INTERVAL 24 MONTH
+    ) AS second_birthday,
+
+    DATE_ADD(
+      DATE(p.dob),
+      INTERVAL 36 MONTH
+    ) AS third_birthday,
+
+
+    /* --------------------------------------------------------
+       PRIMARY COMPLETION YEAR
+       Year child reached age 2
+       -------------------------------------------------------- */
+
+    EXTRACT(
+      YEAR FROM DATE_ADD(
+        DATE(p.dob),
+        INTERVAL 24 MONTH
+      )
+    ) AS assessment_year,
+
+
+    /* --------------------------------------------------------
+       DEMOGRAPHICS
+       -------------------------------------------------------- */
+
+    p.race,
+    p.ethnicity,
+
+    c.payor_category,
+
+    g.census_tract_geoid_2020,
+
+
+    /* --------------------------------------------------------
+       BIRTH VISIT INFORMATION
+       -------------------------------------------------------- */
+
+    e.encounter_id,
+    e.dept_id,
+
+    DATE(
+      e.effective_datetime
+    ) AS birth_visit_date,
+
+    DATE_DIFF(
+      DATE(e.effective_datetime),
+      DATE(p.dob),
+      DAY
+    ) AS birth_visit_age_days,
+
+    ROW_NUMBER() OVER (
+      PARTITION BY e.pat_id
+      ORDER BY
+        e.effective_datetime,
+        e.encounter_id
+    ) AS birth_visit_rank
+
+
+  FROM arcus.encounter AS e
+
+  INNER JOIN arcus.patient AS p
+    ON e.pat_id = p.pat_id
+
+  LEFT JOIN arcus.coverage AS c
+    ON e.coverage_id = c.coverage_id
+
+  LEFT JOIN patient_geospatial_one_row AS g
+    ON e.pat_id = g.pat_id
+
+  CROSS JOIN study_parameters AS sp
+
+
+  WHERE e.primary_care_ind = 1
+
+
+    /* Birth visit must occur within first 14 days */
+
+    AND DATE_DIFF(
+      DATE(e.effective_datetime),
+      DATE(p.dob),
+      DAY
+    ) BETWEEN 0 AND 14
+
+
+    /* --------------------------------------------------------
+       CHILD MUST HAVE TURNED 2 BY DATA CUTOFF
+
+       This produces DOB through August 6, 2024.
+       -------------------------------------------------------- */
+
+    AND DATE_ADD(
+      DATE(p.dob),
+      INTERVAL 24 MONTH
+    ) BETWEEN sp.assessment_start_date
+          AND sp.study_end_date
+
+
+    AND DATE(e.effective_datetime)
+        <= sp.study_end_date
+),
+
+
+/* ============================================================
+   SELECT EARLIEST QUALIFYING BIRTH VISIT
+   ============================================================ */
+
+birth_visit AS (
+
+  SELECT
+    b.pat_id,
+    b.patient_mrn,
+
+    b.dob,
+
+    b.due_date_8_months,
+    b.second_birthday,
+    b.third_birthday,
+
+    b.assessment_year,
+
+    b.race,
+    b.ethnicity,
+    b.payor_category,
+
+    b.birth_visit_date,
+    b.birth_visit_age_days,
+
+    b.census_tract_geoid_2020,
+
+    d.dept_name AS department_name
+
+
+  FROM birth_visit_candidates AS b
+
+  LEFT JOIN arcus.department AS d
+    ON b.dept_id = d.dept_id
+
+  WHERE b.birth_visit_rank = 1
+),
+
+
+/* ============================================================
+   PRIMARY-CARE FOLLOW-UP FLAGS
+   ============================================================ */
+
+follow_up_flags AS (
+
+  SELECT
+    p.pat_id,
+
+
+    /* --------------------------------------------------------
+       ROTAVIRUS
+       Follow-up after 4 months through 8 months
+       -------------------------------------------------------- */
+
+    MAX(
+      CASE
+
+        WHEN e.primary_care_ind = 1
+
+          AND DATE(e.effective_datetime) >
+              DATE_ADD(
+                p.dob,
+                INTERVAL 4 MONTH
+              )
+
+          AND DATE(e.effective_datetime) <=
+              p.due_date_8_months
+
+        THEN 1
+        ELSE 0
+
+      END
+    ) AS has_followup_4_to_8_months,
+
+
+    /* --------------------------------------------------------
+       HEPATITIS B / IPV
+       Follow-up between 6 and 24 months
+       -------------------------------------------------------- */
+
+    MAX(
+      CASE
+
+        WHEN e.primary_care_ind = 1
+
+          AND DATE(e.effective_datetime) >=
+              DATE_ADD(
+                p.dob,
+                INTERVAL 6 MONTH
+              )
+
+          AND DATE(e.effective_datetime) <=
+              p.second_birthday
+
+        THEN 1
+        ELSE 0
+
+      END
+    ) AS has_followup_6_to_24_months,
+
+
+    /* --------------------------------------------------------
+       MMR / VARICELLA / HEP A1 / HIB / PCV
+       Follow-up between 12 and 24 months
+       -------------------------------------------------------- */
+
+    MAX(
+      CASE
+
+        WHEN e.primary_care_ind = 1
+
+          AND DATE(e.effective_datetime) >=
+              DATE_ADD(
+                p.dob,
+                INTERVAL 12 MONTH
+              )
+
+          AND DATE(e.effective_datetime) <=
+              p.second_birthday
+
+        THEN 1
+        ELSE 0
+
+      END
+    ) AS has_followup_12_to_24_months,
+
+
+    /* --------------------------------------------------------
+       DTaP
+       Follow-up between 15 and 24 months
+       -------------------------------------------------------- */
+
+    MAX(
+      CASE
+
+        WHEN e.primary_care_ind = 1
+
+          AND DATE(e.effective_datetime) >=
+              DATE_ADD(
+                p.dob,
+                INTERVAL 15 MONTH
+              )
+
+          AND DATE(e.effective_datetime) <=
+              p.second_birthday
+
+        THEN 1
+        ELSE 0
+
+      END
+    ) AS has_followup_15_to_24_months,
+
+
+    /* --------------------------------------------------------
+       HEPATITIS A DOSE 2
+       Follow-up after age 2 through age 3
+
+       Only relevant for children who have reached age 3.
+       -------------------------------------------------------- */
+
+    MAX(
+      CASE
+
+        WHEN e.primary_care_ind = 1
+
+          AND DATE(e.effective_datetime) >
+              p.second_birthday
+
+          AND DATE(e.effective_datetime) <=
+              p.third_birthday
+
+        THEN 1
+        ELSE 0
+
+      END
+    ) AS has_followup_24_to_36_months
+
+
+  FROM birth_visit AS p
+
+  LEFT JOIN arcus.encounter AS e
+    ON p.pat_id = e.pat_id
+
+  CROSS JOIN study_parameters AS sp
+
+
+  WHERE e.effective_datetime IS NULL
+
+     OR DATE(e.effective_datetime)
+        <= sp.study_end_date
+
+
+  GROUP BY p.pat_id
+),
+
+
+/* ============================================================
+   CLEAN IMMUNIZATION RECORDS
+
+   Keep vaccine administrations through August 6, 2026.
+
+   We need records through age 3 because HepA dose 2 can be
+   received between ages 2 and 3.
+   ============================================================ */
+
+immunizations_clean AS (
+
+  SELECT DISTINCT
+    i.pat_id,
+    i.immune_id,
+
+    UPPER(
+      TRIM(i.immunization_name)
+    ) AS immunization_name,
+
+    DATE(
+      i.immunization_datetime
+    ) AS immunization_date
+
+
+  FROM arcus.immunization AS i
+
+  INNER JOIN birth_visit AS p
+    ON i.pat_id = p.pat_id
+
+  CROSS JOIN study_parameters AS sp
+
+
+  WHERE i.immunization_status_name = 'Given'
+
+    AND i.immunization_datetime IS NOT NULL
+
+    AND i.immunization_name IS NOT NULL
+
+    AND DATE(i.immunization_datetime) >= p.dob
+
+    AND DATE(i.immunization_datetime)
+        <= sp.study_end_date
+
+    AND DATE(i.immunization_datetime)
+        <= p.third_birthday
+),
+
+
+/* ============================================================
+   MAP IMMUNIZATIONS TO VACCINE ANTIGENS
+   ============================================================ */
+
+vaccine_antigens AS (
+
+
+  /* ==========================================================
+     DTaP
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'DTAP' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE REGEXP_CONTAINS(
+    immunization_name,
+    r'(^|[^A-Z0-9])(DTAP|DTP)([^A-Z0-9]|$)'
+  )
+
+  AND NOT REGEXP_CONTAINS(
+    immunization_name,
+    r'(^|[^A-Z0-9])TDAP([^A-Z0-9]|$)'
+  )
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     HEPATITIS B
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'HEPB' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE
+    REGEXP_CONTAINS(
+      immunization_name,
+      r'(^|[^A-Z0-9])(HEPATITIS B|HEP B|HEPB)([^A-Z0-9]|$)'
+    )
+
+    OR immunization_name =
+       'HEP A AND HEP B COMBINATION (TWINRIX)'
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     MMR
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'MMR' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE
+    REGEXP_CONTAINS(
+      immunization_name,
+      r'(^|[^A-Z0-9])(MMR|M-M-R|MMRV|PROQUAD)([^A-Z0-9]|$)'
+    )
+
+    OR REGEXP_CONTAINS(
+      immunization_name,
+      r'(^|[^A-Z0-9])MEASLES[^A-Z0-9]+MUMPS[^A-Z0-9]+RUBELLA([^A-Z0-9]|$)'
+    )
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     VARICELLA
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'VARICELLA' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE
+    REGEXP_CONTAINS(
+      immunization_name,
+      r'(^|[^A-Z0-9])(VARICELLA|VARIVAX|MMRV|PROQUAD)([^A-Z0-9]|$)'
+    )
+
+    OR REGEXP_CONTAINS(
+      immunization_name,
+      r'(^|[^A-Z0-9])CHICKEN[ -]?POX([^A-Z0-9]|$)'
+    )
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     ROTAVIRUS
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'ROTAVIRUS' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE REGEXP_CONTAINS(
+    immunization_name,
+    r'(^|[^A-Z0-9])(ROTAVIRUS|ROTARIX|ROTATEQ)([^A-Z0-9]|$)'
+  )
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     HIB
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'HIB' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE REGEXP_CONTAINS(
+    immunization_name,
+    r'(^|[^A-Z0-9])HIB([^A-Z0-9]|$)'
+  )
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     PCV
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'PCV' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE REGEXP_CONTAINS(
+    immunization_name,
+    r'(^|[^A-Z0-9])(PNEUMOCOCCAL|PCV|PREVNAR)([^A-Z0-9]|$)'
+  )
+
+  AND NOT REGEXP_CONTAINS(
+    immunization_name,
+    r'(^|[^A-Z0-9])(PPSV|PNEUMOVAX)([^A-Z0-9]|$)'
+  )
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     IPV
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'IPV' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE REGEXP_CONTAINS(
+    immunization_name,
+    r'(^|[^A-Z0-9])(IPV|POLIO)([^A-Z0-9]|$)'
+  )
+
+
+  UNION ALL
+
+
+  /* ==========================================================
+     HEPATITIS A
+     ========================================================== */
+
+  SELECT
+    pat_id,
+    immune_id,
+    immunization_date,
+    'HEPA' AS vaccine
+
+  FROM immunizations_clean
+
+  WHERE immunization_name IN (
+    'HEP A AND HEP B COMBINATION (TWINRIX)',
+    'HEP A, PED/ADOL, (NOT SPECIFIED) (RETIRED)',
+    'HEPATITIS A (3 DOSE)(PED/ADOL)',
+    'HEPATITIS A, LIVE ATTENUATED',
+    'HEPATITIS A (PEDIATRIC, NOT SPECIFIED)',
+    'HEPATITIS A (2 DOSE)(PED/ADOL)',
+    'HEPATITIS A (NOT SPECIFIED)'
+  )
+),
+
+
+/* ============================================================
+   REMOVE DUPLICATE ANTIGEN DATES
+   ============================================================ */
+
+vaccine_antigens_deduplicated AS (
+
+  SELECT DISTINCT
+    pat_id,
+    vaccine,
+    immunization_date
+
+  FROM vaccine_antigens
+),
+
+
+/* ============================================================
+   BUILD ORDERED VACCINE DATE ARRAYS
+   ============================================================ */
+
+vaccine_arrays AS (
+
+  SELECT
+    pat_id,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'DTAP', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS dtap_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'HEPB', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS hepb_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'MMR', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS mmr_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'VARICELLA', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS varicella_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'ROTAVIRUS', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS rotavirus_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'HIB', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS hib_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'PCV', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS pcv_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'IPV', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS ipv_dates,
+
+
+    ARRAY_AGG(
+      IF(vaccine = 'HEPA', immunization_date, NULL)
+      IGNORE NULLS
+      ORDER BY immunization_date
+    ) AS hepa_dates
+
+
+  FROM vaccine_antigens_deduplicated
+
+  GROUP BY pat_id
+),
+
+
+/* ============================================================
+   COMBINE PATIENT + FOLLOW-UP + VACCINE INFORMATION
+   ============================================================ */
+
+patient_combined AS (
+
+  SELECT
+    p.*,
+
+    sp.study_end_date,
+
+    COALESCE(
+      f.has_followup_4_to_8_months,
+      0
+    ) AS has_followup_4_to_8_months,
+
+    COALESCE(
+      f.has_followup_6_to_24_months,
+      0
+    ) AS has_followup_6_to_24_months,
+
+    COALESCE(
+      f.has_followup_12_to_24_months,
+      0
+    ) AS has_followup_12_to_24_months,
+
+    COALESCE(
+      f.has_followup_15_to_24_months,
+      0
+    ) AS has_followup_15_to_24_months,
+
+    COALESCE(
+      f.has_followup_24_to_36_months,
+      0
+    ) AS has_followup_24_to_36_months,
+
+    v.dtap_dates,
+    v.hepb_dates,
+    v.mmr_dates,
+    v.varicella_dates,
+    v.rotavirus_dates,
+    v.hib_dates,
+    v.pcv_dates,
+    v.ipv_dates,
+    v.hepa_dates
+
+
+  FROM birth_visit AS p
+
+  CROSS JOIN study_parameters AS sp
+
+  LEFT JOIN follow_up_flags AS f
+    ON p.pat_id = f.pat_id
+
+  LEFT JOIN vaccine_arrays AS v
+    ON p.pat_id = v.pat_id
+),
+
+
+/* ============================================================
+   CREATE INDIVIDUAL VACCINE STATUSES
+   ============================================================ */
+
+component_statuses AS (
+
+  SELECT
+    p.*,
+
+
+    /* ==========================================================
+       DTaP — DOSE 4 BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.dtap_dates[SAFE_OFFSET(3)] IS NOT NULL
+
+        AND p.dtap_dates[SAFE_OFFSET(3)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.dtap_dates[SAFE_OFFSET(3)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_15_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS dtap_status,
+
+
+    /* ==========================================================
+       HEPATITIS B — DOSE 3 BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.hepb_dates[SAFE_OFFSET(2)] IS NOT NULL
+
+        AND p.hepb_dates[SAFE_OFFSET(2)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.hepb_dates[SAFE_OFFSET(2)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_6_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS hepb_status,
+
+
+    /* ==========================================================
+       MMR — FIRST DOSE BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.mmr_dates[SAFE_OFFSET(0)] IS NOT NULL
+
+        AND p.mmr_dates[SAFE_OFFSET(0)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.mmr_dates[SAFE_OFFSET(0)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_12_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS mmr_status,
+
+
+    /* ==========================================================
+       VARICELLA — FIRST DOSE BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.varicella_dates[SAFE_OFFSET(0)] IS NOT NULL
+
+        AND p.varicella_dates[SAFE_OFFSET(0)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.varicella_dates[SAFE_OFFSET(0)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_12_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS varicella_status,
+
+
+    /* ==========================================================
+       ROTAVIRUS — COMPLETE BY 8 MONTHS
+       Current definition = >=2 doses
+       ========================================================== */
+
+    CASE
+
+      WHEN ARRAY_LENGTH(
+        ARRAY(
+
+          SELECT vaccination_date
+
+          FROM UNNEST(
+            IFNULL(
+              p.rotavirus_dates,
+              ARRAY<DATE>[]
+            )
+          ) AS vaccination_date
+
+          WHERE vaccination_date
+                <= p.due_date_8_months
+        )
+      ) >= 2
+
+        THEN CAST(
+          ARRAY_REVERSE(
+            ARRAY(
+
+              SELECT vaccination_date
+
+              FROM UNNEST(
+                IFNULL(
+                  p.rotavirus_dates,
+                  ARRAY<DATE>[]
+                )
+              ) AS vaccination_date
+
+              WHERE vaccination_date
+                    <= p.due_date_8_months
+
+              ORDER BY vaccination_date
+            )
+          )[SAFE_OFFSET(0)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_4_to_8_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS rotavirus_status,
+
+
+    /* ==========================================================
+       HIB — MINIMUM 3 DOSES BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.hib_dates[SAFE_OFFSET(2)] IS NOT NULL
+
+        AND p.hib_dates[SAFE_OFFSET(2)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.hib_dates[SAFE_OFFSET(2)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_12_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS hib_status,
+
+
+    /* ==========================================================
+       PCV — DOSE 4 BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.pcv_dates[SAFE_OFFSET(3)] IS NOT NULL
+
+        AND p.pcv_dates[SAFE_OFFSET(3)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.pcv_dates[SAFE_OFFSET(3)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_12_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS pcv_status,
+
+
+    /* ==========================================================
+       IPV — DOSE 3 BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.ipv_dates[SAFE_OFFSET(2)] IS NOT NULL
+
+        AND p.ipv_dates[SAFE_OFFSET(2)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.ipv_dates[SAFE_OFFSET(2)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_6_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS ipv_status,
+
+
+    /* ==========================================================
+       HEPATITIS A — FIRST DOSE BY AGE 2
+       ========================================================== */
+
+    CASE
+
+      WHEN p.hepa_dates[SAFE_OFFSET(0)] IS NOT NULL
+
+        AND p.hepa_dates[SAFE_OFFSET(0)]
+            <= p.second_birthday
+
+        THEN CAST(
+          p.hepa_dates[SAFE_OFFSET(0)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_12_to_24_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS hepa_first_dose_status,
+
+
+    /* ==========================================================
+       HEPATITIS A — SECOND DOSE BY AGE 3
+
+       If child has not yet reached age 3:
+         -> Not due
+       ========================================================== */
+
+    CASE
+
+      WHEN p.third_birthday > p.study_end_date
+        THEN 'Not due'
+
+      WHEN p.hepa_dates[SAFE_OFFSET(1)] IS NOT NULL
+
+        AND p.hepa_dates[SAFE_OFFSET(1)]
+            <= p.third_birthday
+
+        THEN CAST(
+          p.hepa_dates[SAFE_OFFSET(1)]
+          AS STRING
+        )
+
+      WHEN p.has_followup_24_to_36_months = 0
+        THEN 'Loss to follow-up'
+
+      ELSE 'Not vaccinated'
+
+    END AS hepa_final_dose_status
+
+
+  FROM patient_combined AS p
+),
+
+
+/* ============================================================
+   OVERALL COMPLETION STATUS
+
+   IMPORTANT:
+
+   Everyone must complete all AGE-2 requirements.
+
+   HepA dose 2 is only included if the child has reached age 3.
+
+   Therefore:
+   - age 2 to <3 years:
+       HepA2 is ignored
+   - age >=3 years:
+       HepA2 is required
+   ============================================================ */
+
+overall_completion AS (
+
+  SELECT
+    c.*,
+
+
+    CASE
+
+
+      /* ======================================================
+         LOSS TO FOLLOW-UP FOR ANY REQUIRED AGE-2 COMPONENT
+         ====================================================== */
+
+      WHEN
+        c.dtap_status = 'Loss to follow-up'
+        OR c.hepb_status = 'Loss to follow-up'
+        OR c.mmr_status = 'Loss to follow-up'
+        OR c.varicella_status = 'Loss to follow-up'
+        OR c.rotavirus_status = 'Loss to follow-up'
+        OR c.hib_status = 'Loss to follow-up'
+        OR c.pcv_status = 'Loss to follow-up'
+        OR c.ipv_status = 'Loss to follow-up'
+        OR c.hepa_first_dose_status = 'Loss to follow-up'
+
+        THEN 'Loss to follow-up'
+
+
+      /* ======================================================
+         HEP A DOSE 2 LTFU ONLY MATTERS IF CHILD REACHED AGE 3
+         ====================================================== */
+
+      WHEN
+        c.third_birthday <= c.study_end_date
+
+        AND c.hepa_final_dose_status =
+            'Loss to follow-up'
+
+        THEN 'Loss to follow-up'
+
+
+      /* ======================================================
+         MISSED ANY REQUIRED AGE-2 VACCINE
+         ====================================================== */
+
+      WHEN
+        c.dtap_status = 'Not vaccinated'
+        OR c.hepb_status = 'Not vaccinated'
+        OR c.mmr_status = 'Not vaccinated'
+        OR c.varicella_status = 'Not vaccinated'
+        OR c.rotavirus_status = 'Not vaccinated'
+        OR c.hib_status = 'Not vaccinated'
+        OR c.pcv_status = 'Not vaccinated'
+        OR c.ipv_status = 'Not vaccinated'
+        OR c.hepa_first_dose_status = 'Not vaccinated'
+
+        THEN 'Not vaccinated'
+
+
+      /* ======================================================
+         IF AGE >=3, HEP A DOSE 2 IS ALSO REQUIRED
+         ====================================================== */
+
+      WHEN
+        c.third_birthday <= c.study_end_date
+
+        AND c.hepa_final_dose_status =
+            'Not vaccinated'
+
+        THEN 'Not vaccinated'
+
+
+      /* ======================================================
+         OTHERWISE CHILD HAS COMPLETED EVERYTHING THEY WERE DUE
+         TO RECEIVE
+         ====================================================== */
+
+      ELSE 'Vaccinated'
+
+    END AS completion_status
+
+
+  FROM component_statuses AS c
+)
+
+
+/* ============================================================
+   FINAL PATIENT-LEVEL OUTPUT
+   ============================================================ */
+
+SELECT
+
+  pat_id,
+  patient_mrn,
+  dob,
+
+  due_date_8_months,
+  second_birthday,
+  third_birthday,
+
+  assessment_year,
+
+  race,
+  ethnicity,
+  payor_category,
+
+  department_name,
+
+  birth_visit_date,
+  birth_visit_age_days,
+
+  census_tract_geoid_2020,
+
+
+  /* ==========================================================
+     COMPONENT STATUSES
+     ========================================================== */
+
+  dtap_status,
+  hepb_status,
+  hib_status,
+  pcv_status,
+  ipv_status,
+  rotavirus_status,
+
+  mmr_status,
+  varicella_status,
+
+  hepa_first_dose_status,
+  hepa_final_dose_status,
+
+
+  /* ==========================================================
+     WHETHER HEP A DOSE 2 WAS REQUIRED
+     ========================================================== */
+
+  CASE
+
+    WHEN third_birthday <= study_end_date
+      THEN 1
+
+    ELSE 0
+
+  END AS hepa_dose2_required,
+
+
+  /* ==========================================================
+     OVERALL COMPLETION
+     ========================================================== */
+
+  completion_status,
+
+
+  CASE
+
+    WHEN completion_status = 'Vaccinated'
+      THEN 1
+
+    WHEN completion_status = 'Not vaccinated'
+      THEN 0
+
+    ELSE NULL
+
+  END AS complete
+
+
+FROM overall_completion
+
+
+ORDER BY
+  assessment_year,
+  department_name,
+  patient_mrn
+
+"
+
+
+completion_result <- bq_table_download(
+  bq_project_query(
+    project_id,
+    table_query
+  )
+)
+
+completion_result
+```
+```{r}
+library(readr)
+patient_COI_OCT_3 <- read_csv("patient_COI_OCT_3.csv")
+```
+
+```{r}
+# ============================================================
+# 1. LOAD PACKAGES
+# ============================================================
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(forcats)
+library(ggplot2)
+library(scales)
+```
+```{r}
+# ============================================================
+# 2. START GRAPHING DATASET
+# ============================================================
+
+completion_graph_data <- completion_result %>%
+  
+  # Keep only children whose overall completion status
+  # can actually be determined
+  filter(
+    completion_status %in% c(
+      "Vaccinated",
+      "Not vaccinated"
+    )
+  ) %>%
+  
+  mutate(
+    
+    # --------------------------------------------------------
+    # BINARY COMPLETION OUTCOME
+    # --------------------------------------------------------
+    
+    complete = if_else(
+      completion_status == "Vaccinated",
+      1L,
+      0L
+    ),
+    
+    
+    # --------------------------------------------------------
+    # RACE
+    # --------------------------------------------------------
+    
+    race_group = case_when(
+      
+      str_detect(
+        str_to_lower(race),
+        "white"
+      ) ~ "White",
+      
+      str_detect(
+        str_to_lower(race),
+        "black|african"
+      ) ~ "Black",
+      
+      str_detect(
+        str_to_lower(race),
+        "asian"
+      ) ~ "Asian",
+      
+      str_detect(
+        str_to_lower(race),
+        "multi|multiple"
+      ) ~ "Multi Race",
+      
+      TRUE ~ "Other/Refused/Unknown"
+    ),
+    
+    
+    # --------------------------------------------------------
+    # ETHNICITY
+    # --------------------------------------------------------
+    
+    ethnicity_group = case_when(
+      
+      str_detect(
+        str_to_lower(ethnicity),
+        "hispanic|spanish|latin"
+      ) ~ "Hispanic/Latino",
+      
+      TRUE ~ "Non-Hispanic/Non-Latino/Refused/Unknown"
+    ),
+    
+    
+    # --------------------------------------------------------
+    # INSURANCE
+    # --------------------------------------------------------
+    
+    insurance_group = case_when(
+      
+      str_to_upper(payor_category) == "PRIVATE" ~
+        "Private",
+      
+      str_to_upper(payor_category) == "MEDICAID" ~
+        "Medicaid",
+      
+      TRUE ~ "SELF-PAY"
+    )
+  )
+```
+
+
+```{r}
+# Make sure MRN is the same type
+completion_graph_data <- completion_graph_data %>%
+  mutate(patient_mrn = as.character(patient_mrn))
+
+patient_COI_OCT_3 <- patient_COI_OCT_3 %>%
+  mutate(patient_mrn = as.character(patient_mrn))
+
+# ============================================================
+# 4. ADD COI
+# ============================================================
+
+completion_graph_data <- completion_graph_data %>%
+  left_join(
+    patient_COI_OCT_3 %>%
+      select(
+        patient_mrn,
+        c5_COI_nat
+      ) %>%
+      distinct(
+        patient_mrn,
+        .keep_all = TRUE
+      ),
+    by = "patient_mrn"
+  )
+```
+```{r}
+# ============================================================
+# CONSOLIDATE TO THE 27 CLINICS
+# ============================================================
+
+completion_graph_data <- completion_graph_data %>%
+  mutate(
+    
+    department_name_clean = str_to_upper(
+      str_squish(department_name)
+    ),
+    
+    clinic_category = case_when(
+      
+      # --------------------------------------------------------
+      # CONSOLIDATED CLINICS
+      # --------------------------------------------------------
+      
+      department_name_clean %in% c(
+        "NORTH HILLS CARE NTWK",
+        "W CHESTER CARE NTWK"
+      ) ~ "West Chester",
+      
+      department_name_clean %in% c(
+        "MEDIA CARE NTWK",
+        "DREXEL HILL CARE NTWK",
+        "BROOMALL CARE NTWK"
+      ) ~ "Delco",
+      
+      department_name_clean %in% c(
+        "COLLEGEVILLE CARE NTWK",
+        "PRIMARY CARE SUNNYBRK"
+      ) ~ "Collegeville/Sunnybrook",
+      
+      department_name_clean %in% c(
+        "SOMERS PNT CARE NTWK",
+        "SMITHVILLE CARE NTWK",
+        "CAPE MAY CARE NTWK"
+      ) ~ "Harborview",
+      
+      department_name_clean %in% c(
+        "DH AT PC SPRINGFIELD",
+        "PRIM CARE SPRINGFIELD"
+      ) ~ "Springfield",
+      
+      
+      # --------------------------------------------------------
+      # INDIVIDUAL CLINICS
+      # --------------------------------------------------------
+      
+      department_name_clean ==
+        "CC CARE NTWK" ~
+        "Cobbs Creek",
+      
+      department_name_clean ==
+        "CHADDS FORD CARE NTWK" ~
+        "Chadds Ford",
+      
+      department_name_clean ==
+        "CHESTNUT HL CARE NTWK" ~
+        "Chestnut Hill",
+      
+      department_name_clean ==
+        "COATESVILLE CARE NTWK" ~
+        "Coatesville",
+      
+      department_name_clean ==
+        "FLOURTOWN CARE NTWK" ~
+        "Flourtown",
+      
+      department_name_clean ==
+        "GIBBSBORO CARE NETWORK" ~
+        "Gibbsboro",
+      
+      department_name_clean ==
+        "HAVERFORD CARE NTWK" ~
+        "Haverford",
+      
+      department_name_clean ==
+        "HIGHPOINT CARE NTWK" ~
+        "Highpoint",
+      
+      department_name_clean ==
+        "KARABOTS CARE NTWK" ~
+        "Karabots",
+      
+      department_name_clean ==
+        "KENNETT SQ CARE NTWK" ~
+        "Kennett Square",
+      
+      department_name_clean ==
+        "MKT 3550 CN CHOP CAMP" ~
+        "CHOP Campus",
+      
+      department_name_clean ==
+        "MOORESTOWN CARE NTWK" ~
+        "Moorestown",
+      
+      department_name_clean ==
+        "NEWTOWN CARE NTWK" ~
+        "Newtown",
+      
+      department_name_clean ==
+        "NORRISTOWN CARE NTWK" ~
+        "Norristown",
+      
+      department_name_clean ==
+        "PAOLI CARE NTWK" ~
+        "Paoli",
+      
+      department_name_clean ==
+        "PRIM CARE DOYLESTOWN" ~
+        "Doylestown",
+      
+      department_name_clean ==
+        "PRIMARY CARE SOUDERTON" ~
+        "Souderton",
+      
+      department_name_clean ==
+        "ROXBOROUGH CARE NTWK" ~
+        "Roxborough",
+      
+      department_name_clean ==
+        "S PHILA CARE NTWK" ~
+        "South Philadelphia",
+      
+      department_name_clean ==
+        "SALEM ROAD CARE NTWK" ~
+        "Salem Road",
+      
+      department_name_clean ==
+        "W GROVE CARE NTWK" ~
+        "West Grove",
+      
+      department_name_clean ==
+        "POTTSTOWN CARE NETWORK" ~
+        "Pottstown",
+      
+      
+      # Anything else should NOT automatically become a clinic
+      TRUE ~ NA_character_
+    )
+  )
+```
+```{r}
+# ============================================================
+# 6. ANONYMIZE CLINICS
+# ============================================================
+
+clinic_key <- completion_graph_data %>%
+  filter(
+    !is.na(clinic_category)
+  ) %>%
+  distinct(
+    clinic_category
+  ) %>%
+  arrange(
+    clinic_category
+  ) %>%
+  mutate(
+    clinic_anonymous = paste0(
+      "Clinic ",
+      row_number()
+    )
+  )
+
+completion_graph_data <- completion_graph_data %>%
+  left_join(
+    clinic_key,
+    by = "clinic_category"
+  )
+```
+
+```{r}
+# ============================================================
+# 7. CHECK VARIABLES BEFORE GRAPHING
+# ============================================================
+
+completion_graph_data %>%
+  summarise(
+    
+    n = n(),
+    
+    race_missing = sum(
+      is.na(race_group)
+    ),
+    
+    ethnicity_missing = sum(
+      is.na(ethnicity_group)
+    ),
+    
+    insurance_missing = sum(
+      is.na(insurance_group)
+    ),
+    
+    coi_missing = sum(
+      is.na(c5_COI_nat)
+    ),
+    
+    clinic_missing = sum(
+      is.na(clinic_anonymous)
+    )
+  )
+```
+```{r}
+# ============================================================
+# 8. COMPLETION BY RACE
+# ============================================================
+
+completion_race <- completion_graph_data %>%
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026,
+    !is.na(race_group)
+  ) %>%
+  group_by(
+    assessment_year,
+    race_group
+  ) %>%
+  summarise(
+    n = n(),
+    completed_n = sum(complete == 1),
+    completion_rate = 100 * mean(complete),
+    .groups = "drop"
+  )
+
+
+completion_race_plot <- ggplot(
+  completion_race,
+  aes(
+    x = assessment_year,
+    y = completion_rate,
+    color = race_group,
+    group = race_group
+  )
+) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1) +
+  scale_x_continuous(
+    breaks = 2016:2026
+  ) +
+  scale_y_continuous(
+    limits = c(70, 100),
+    breaks = seq(70, 100, 5),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    title = "Complete Childhood Vaccination by Race",
+    x = "Year child reached age 2",
+    y = "Complete vaccination (%)",
+    color = "Race"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), 
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+completion_race_plot
+```
+```{r}
+# ============================================================
+# 9. COMPLETION BY ETHNICITY
+# ============================================================
+
+completion_ethnicity <- completion_graph_data %>%
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026,
+    !is.na(ethnicity_group)
+  ) %>%
+  group_by(
+    assessment_year,
+    ethnicity_group
+  ) %>%
+  summarise(
+    n = n(),
+    completed_n = sum(complete == 1),
+    completion_rate = 100 * mean(complete),
+    .groups = "drop"
+  )
+
+
+completion_ethnicity_plot <- ggplot(
+  completion_ethnicity,
+  aes(
+    x = assessment_year,
+    y = completion_rate,
+    color = ethnicity_group,
+    group = ethnicity_group
+  )
+) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 1.5) +
+  scale_x_continuous(
+    breaks = 2016:2026
+  ) +
+  scale_y_continuous(
+    limits = c(70, 100),
+    breaks = seq(70, 100, 5),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    title = "Complete Childhood Vaccination by Ethnicity",
+    x = "Year child reached age 2",
+    y = "Complete vaccination (%)",
+    color = "Ethnicity"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+completion_ethnicity_plot
+```
+```{r}
+# ============================================================
+# COMPLETION BY COI
+# ============================================================
+
+completion_coi <- completion_graph_data %>%
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026,
+    !is.na(c5_COI_nat),
+    c5_COI_nat != "Missing"
+  ) %>%
+  mutate(
+    c5_COI_nat = factor(
+      c5_COI_nat,
+      levels = c(
+        "Very High",
+        "High",
+        "Moderate",
+        "Low",
+        "Very Low"
+      )
+    )
+  ) %>%
+  group_by(
+    assessment_year,
+    c5_COI_nat
+  ) %>%
+  summarise(
+    n = n(),
+    completed_n = sum(
+      complete == 1,
+      na.rm = TRUE
+    ),
+    completion_rate = 100 * mean(
+      complete,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+
+completion_coi_plot <- ggplot(
+  completion_coi,
+  aes(
+    x = assessment_year,
+    y = completion_rate,
+    color = c5_COI_nat,
+    group = c5_COI_nat
+  )
+) +
+  geom_line(
+    linewidth = 0.5
+  ) +
+  geom_point(
+    size = 1
+  ) +
+  scale_x_continuous(
+    breaks = 2016:2026
+  ) +
+  scale_y_continuous(
+    limits = c(70, 100),
+    breaks = seq(
+      70,
+      100,
+      5
+    ),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    title = "Complete Childhood Vaccination by Child Opportunity Index",
+    x = "Year child reached age 2",
+    y = "Complete vaccination (%)",
+    color = "COI"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+
+completion_coi_plot
+```
+```{r}
+# ============================================================
+# 11. COMPLETION BY INSURANCE
+# ============================================================
+
+completion_insurance <- completion_graph_data %>%
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026,
+    !is.na(insurance_group)
+  ) %>%
+  group_by(
+    assessment_year,
+    insurance_group
+  ) %>%
+  summarise(
+    n = n(),
+    completed_n = sum(complete == 1),
+    completion_rate = 100 * mean(complete),
+    .groups = "drop"
+  )
+
+
+completion_insurance_plot <- ggplot(
+  completion_insurance,
+  aes(
+    x = assessment_year,
+    y = completion_rate,
+    color = insurance_group,
+    group = insurance_group
+  )
+) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1) +
+  scale_x_continuous(
+    breaks = 2016:2026
+  ) +
+  scale_y_continuous(
+    limits = c(70, 100),
+    breaks = seq(70, 100, 5),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    title = "Complete Childhood Vaccination by Insurance",
+    x = "Year child reached age 2",
+    y = "Complete vaccination (%)",
+    color = "Insurance"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), 
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+completion_insurance_plot
+```
+```{r}
+# ============================================================
+# CLINIC COLORS
+# Same clinic = same color in every figure
+# ============================================================
+
+library(Polychrome)
+
+clinic_colors_anonymous <- setNames(
+  Polychrome::palette36.colors(
+    nrow(clinic_key)
+  ),
+  clinic_key$clinic_anonymous
+)
+
+clinic_colors_anonymous
+```
+```{r}
+# ============================================================
+# 12. COMPLETION BY CLINIC
+# ============================================================
+
+completion_clinic <- completion_graph_data %>%
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026,
+    !is.na(clinic_anonymous)
+  ) %>%
+  group_by(
+    assessment_year,
+    clinic_anonymous
+  ) %>%
+  summarise(
+    n = n(),
+    completed_n = sum(complete == 1),
+    completion_rate = 100 * mean(complete),
+    .groups = "drop"
+  )
+
+
+completion_clinic_plot <- ggplot(
+  completion_clinic,
+  aes(
+    x = assessment_year,
+    y = completion_rate,
+    color = clinic_anonymous,
+    group = clinic_anonymous
+  )
+) +
+  geom_line(
+    linewidth = 0.5,
+    alpha = 0.8
+  ) +
+  geom_point(
+    size = 1
+  ) +
+  scale_x_continuous(
+    breaks = 2016:2026
+  ) +
+  scale_y_continuous(
+    limits = c(65, 100),
+    breaks = seq(65, 100, 5),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    title = "Complete Childhood Vaccination by Primary Care Clinic",
+    x = "Year child reached age 2",
+    y = "Complete vaccination (%)",
+    color = "Clinic"
+  ) +
+  scale_color_manual(
+  values = clinic_colors_anonymous,
+  drop = FALSE
+)+
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), 
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+completion_clinic_plot
+```
+```{r}
+# ============================================================
+# 13. CLINIC CHANGE: 2016 TO 2026
+# ============================================================
+
+# ============================================================
+# CLINIC CHANGE: 2016 TO 2026
+# ============================================================
+
+clinic_change_2016_2026 <- completion_clinic %>%
+  
+  filter(
+    assessment_year %in% c(
+      2016,
+      2026
+    )
+  ) %>%
+  
+  select(
+    clinic_anonymous,
+    assessment_year,
+    completion_rate
+  ) %>%
+  
+  pivot_wider(
+    names_from = assessment_year,
+    values_from = completion_rate,
+    names_prefix = "rate_"
+  ) %>%
+  
+  filter(
+    !is.na(rate_2016),
+    !is.na(rate_2026)
+  ) %>%
+  
+  mutate(
+    change_2016_2026 =
+      rate_2026 -
+      rate_2016
+  ) %>%
+  
+  arrange(
+    change_2016_2026
+  ) %>%
+  
+  mutate(
+    clinic_anonymous = factor(
+      clinic_anonymous,
+      levels = clinic_anonymous
+    )
+  )
+```
+```{r}
+# ============================================================
+# VERTICAL GRAPH
+# COMPLETION CHANGE 2016 TO 2026
+# ============================================================
+
+clinic_change_2016_2026_plot <- ggplot(
+  
+  clinic_change_2016_2026,
+  
+  aes(
+    x = clinic_anonymous,
+    y = change_2016_2026,
+    fill = clinic_anonymous
+  )
+) +
+  
+  geom_col(
+    width = 0.7
+  ) +
+  
+  geom_hline(
+    yintercept = 0,
+    linewidth = 0.6
+  ) +
+  
+  scale_fill_manual(
+    values = clinic_colors_anonymous,
+    drop = FALSE
+  ) +
+  
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(
+        0.08,
+        0.08
+      )
+    )
+  ) +
+  
+  labs(
+    title = "Change in Complete Childhood Vaccination by Clinic",
+    subtitle = "2026 minus 2016",
+    x = NULL,
+    y = "Change in completion rate (percentage points)"
+  ) +
+  
+  theme_classic() +
+  
+  theme(
+    legend.position = "none",
+    
+    plot.title = element_text(
+      hjust = 0.5
+    ),
+    
+    plot.subtitle = element_text(
+      hjust = 0.5
+    ),
+    
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+
+clinic_change_2016_2026_plot
+```
+```{r}
+# ============================================================
+# CLINIC CHANGE: 2016 TO 2025
+# ============================================================
+
+clinic_change_2016_2025 <- completion_clinic %>%
+  
+  filter(
+    assessment_year %in% c(
+      2016,
+      2025
+    )
+  ) %>%
+  
+  select(
+    clinic_anonymous,
+    assessment_year,
+    completion_rate
+  ) %>%
+  
+  pivot_wider(
+    names_from = assessment_year,
+    values_from = completion_rate,
+    names_prefix = "rate_"
+  ) %>%
+  
+  filter(
+    !is.na(rate_2016),
+    !is.na(rate_2025)
+  ) %>%
+  
+  mutate(
+    change_2016_2025 =
+      rate_2025 -
+      rate_2016
+  ) %>%
+  
+  arrange(
+    change_2016_2025
+  ) %>%
+  
+  mutate(
+    clinic_anonymous = factor(
+      clinic_anonymous,
+      levels = clinic_anonymous
+    )
+  )
+```
+```{r}
+# ============================================================
+# VERTICAL GRAPH
+# COMPLETION CHANGE 2016 TO 2025
+# ============================================================
+
+clinic_change_2016_2025_plot <- ggplot(
+  
+  clinic_change_2016_2025,
+  
+  aes(
+    x = clinic_anonymous,
+    y = change_2016_2025,
+    fill = clinic_anonymous
+  )
+) +
+  
+  geom_col(
+    width = 0.7
+  ) +
+  
+  geom_hline(
+    yintercept = 0,
+    linewidth = 0.6
+  ) +
+  
+  scale_fill_manual(
+    values = clinic_colors_anonymous,
+    drop = FALSE
+  ) +
+  
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(
+        0.08,
+        0.08
+      )
+    )
+  ) +
+  
+  labs(
+    title = "Change in Complete Childhood Vaccination by Clinic",
+    subtitle = "2025 minus 2016",
+    x = NULL,
+    y = "Change in completion rate (percentage points)"
+  ) +
+  
+  theme_classic() +
+  
+  theme(
+    legend.position = "none",
+    
+    plot.title = element_text(
+      hjust = 0.5
+    ),
+    
+    plot.subtitle = element_text(
+      hjust = 0.5
+    ),
+    
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+
+clinic_change_2016_2025_plot
+```
+```{r}
+# ============================================================
+# TABLE 1 DATASET
+# Evaluable completion cohort
+# ============================================================
+
+library(dplyr)
+library(forcats)
+library(gtsummary)
+
+table1_data <- completion_graph_data %>%
+  
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026
+  ) %>%
+  
+  mutate(
+    
+    # --------------------------------------------------------
+    # OUTCOME
+    # --------------------------------------------------------
+    
+    completion_status = factor(
+      completion_status,
+      levels = c(
+        "Vaccinated",
+        "Not vaccinated"
+      )
+    ),
+    
+    
+    # --------------------------------------------------------
+    # RACE
+    # --------------------------------------------------------
+    
+    race_group = factor(
+      race_group,
+      levels = c(
+        "White",
+        "Black",
+        "Asian",
+        "Multi Race",
+        "Other/Refused/Unknown"
+      )
+    ),
+    
+    
+    # --------------------------------------------------------
+    # ETHNICITY
+    # --------------------------------------------------------
+    
+    ethnicity_group = factor(
+      ethnicity_group
+    ),
+    
+    
+    # --------------------------------------------------------
+    # INSURANCE
+    # --------------------------------------------------------
+    
+    insurance_group = factor(
+      insurance_group
+    ),
+    
+    
+    # --------------------------------------------------------
+    # COI
+    # Keep missing as an explicit category for Table 1
+    # --------------------------------------------------------
+    
+    c5_COI_nat = as.character(
+      c5_COI_nat
+    ),
+    
+    c5_COI_nat = case_when(
+      is.na(c5_COI_nat) ~ "Missing",
+      TRUE ~ c5_COI_nat
+    ),
+    
+    c5_COI_nat = factor(
+      c5_COI_nat,
+      levels = c(
+        "Very High",
+        "High",
+        "Moderate",
+        "Low",
+        "Very Low",
+        "Missing"
+      )
+    ),
+    
+    
+    # --------------------------------------------------------
+    # YEAR
+    # --------------------------------------------------------
+    
+    assessment_year = factor(
+      assessment_year,
+      levels = 2016:2026
+    )
+  )
+```
+```{r}
+# ============================================================
+# TABLE 1
+# CHARACTERISTICS BY COMPLETE VACCINATION STATUS
+# ============================================================
+
+table1 <- table1_data %>%
+  
+  select(
+    completion_status,
+    assessment_year,
+    race_group,
+    ethnicity_group,
+    insurance_group,
+    c5_COI_nat
+  ) %>%
+  
+  tbl_summary(
+    
+    by = completion_status,
+    
+    statistic = list(
+      all_categorical() ~ "{n} ({p}%)"
+    ),
+    
+    missing = "no",
+    
+    label = list(
+      assessment_year ~ "Assessment year",
+      race_group ~ "Race",
+      ethnicity_group ~ "Ethnicity",
+      insurance_group ~ "Insurance",
+      c5_COI_nat ~ "Child Opportunity Index"
+    ),
+    
+    digits = all_categorical() ~ c(0, 1)
+  ) %>%
+  
+  add_overall(
+    last = FALSE
+  ) %>%
+  
+  add_p() %>%
+  
+  bold_labels()
+
+
+table1
+```
+```{r}
+# ============================================================
+# MODELING DATA
+# ============================================================
+
+library(dplyr)
+library(lme4)
+library(emmeans)
+library(purrr)
+library(tidyr)
+
+model_data <- completion_graph_data %>%
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026,
+    !is.na(complete),
+    !is.na(race_group),
+    !is.na(ethnicity_group),
+    !is.na(insurance_group),
+    !is.na(c5_COI_nat),
+    c5_COI_nat != "Missing",
+    !is.na(clinic_anonymous)
+  ) %>%
+  mutate(
+    
+    # --------------------------------------------------------
+    # REFERENCE CATEGORIES
+    # --------------------------------------------------------
+    
+    race_group = factor(
+      race_group,
+      levels = c(
+        "White",
+        "Black",
+        "Asian",
+        "Multi Race",
+        "Other/Refused/Unknown"
+      )
+    ),
+    
+    ethnicity_group = factor(
+      ethnicity_group
+    ),
+    
+    insurance_group = factor(
+      insurance_group
+    ),
+    
+    c5_COI_nat = factor(
+      c5_COI_nat,
+      levels = c(
+        "Very High",
+        "High",
+        "Moderate",
+        "Low",
+        "Very Low"
+      )
+    ),
+    
+    assessment_year = factor(
+      assessment_year,
+      levels = 2016:2026
+    ),
+    
+    clinic_anonymous = factor(
+      clinic_anonymous
+    )
+  )
+```
+```{r}
+# ============================================================
+# FIXED-EFFECT MODIFIED POISSON MODEL
+# Clinic = fixed effect
+# ============================================================
+
+fixed_rr_model <- glm(
+  
+  complete ~
+    assessment_year +
+    race_group +
+    ethnicity_group +
+    insurance_group +
+    c5_COI_nat +
+    clinic_anonymous,
+  
+  data = model_data,
+  
+  family = poisson(
+    link = "log"
+  )
+)
+# ============================================================
+# ROBUST VARIANCE
+# ============================================================
+
+fixed_rr_vcov <- sandwich::vcovHC(
+  fixed_rr_model,
+  type = "HC0"
+)
+
+fixed_rr_results <- lmtest::coeftest(
+  fixed_rr_model,
+  vcov. = fixed_rr_vcov
+)
+
+fixed_rr_results
+```
+```{r}
+library(glmmTMB)
+# ============================================================
+# RANDOM-EFFECT MODIFIED POISSON MODEL
+# Clinic = random intercept
+# ============================================================
+
+random_rr_model <- glmmTMB(
+  
+  complete ~
+    assessment_year +
+    race_group +
+    ethnicity_group +
+    insurance_group +
+    c5_COI_nat +
+    (1 | clinic_anonymous),
+  
+  data = model_data,
+  
+  family = poisson(
+    link = "log"
+  )
+)
+
+summary(random_rr_model)
+```
+```{r}
+library(marginaleffects)
+# ============================================================
+# FUNCTION:
+# UNADJUSTED + MARGINAL PREDICTED PROBABILITY
+# ============================================================
+
+make_probability_table <- function(
+    data,
+    model,
+    variable,
+    vcov = NULL
+) {
+  
+  # ----------------------------------------------------------
+  # A. UNADJUSTED PROBABILITY
+  # ----------------------------------------------------------
+  
+  unadjusted <- data %>%
+    
+    filter(
+      !is.na(.data[[variable]]),
+      !is.na(complete)
+    ) %>%
+    
+    group_by(
+      Variable = .data[[variable]]
+    ) %>%
+    
+    summarise(
+      
+      `Unadjusted Probability (%)` =
+        mean(
+          complete == 1,
+          na.rm = TRUE
+        ) * 100,
+      
+      .groups = "drop"
+    ) %>%
+    
+    mutate(
+      Variable = as.character(
+        Variable
+      )
+    )
+  
+  
+  # ----------------------------------------------------------
+  # B. MARGINAL PREDICTED PROBABILITY
+  # ----------------------------------------------------------
+  
+  if (is.null(vcov)) {
+    
+    pp <- avg_predictions(
+      model,
+      variables = variable,
+      type = "response"
+    )
+    
+  } else {
+    
+    pp <- avg_predictions(
+      model,
+      variables = variable,
+      vcov = vcov,
+      type = "response"
+    )
+  }
+  
+  
+  pp <- pp %>%
+    as.data.frame()
+  
+  
+  pp_clean <- data.frame(
+    
+    Variable =
+      as.character(
+        pp[[variable]]
+      ),
+    
+    `Marginal Probability (%)` =
+      pp$estimate * 100,
+    
+    `PP CI Lower` =
+      pp$conf.low * 100,
+    
+    `PP CI Upper` =
+      pp$conf.high * 100,
+    
+    check.names = FALSE
+  )
+  
+  
+  # ----------------------------------------------------------
+  # C. COMBINE
+  # ----------------------------------------------------------
+  
+  final_table <- unadjusted %>%
+    
+    left_join(
+      pp_clean,
+      by = "Variable"
+    ) %>%
+    
+    mutate(
+      
+      `Unadjusted Probability (%)` =
+        round(
+          `Unadjusted Probability (%)`,
+          2
+        ),
+      
+      `Marginal Probability (%)` =
+        round(
+          `Marginal Probability (%)`,
+          2
+        ),
+      
+      `PP CI Lower` =
+        round(
+          `PP CI Lower`,
+          2
+        ),
+      
+      `PP CI Upper` =
+        round(
+          `PP CI Upper`,
+          2
+        ),
+      
+      Variable_Type = variable,
+      .before = Variable
+    )
+  
+  
+  return(
+    final_table
+  )
+}
+```
+```{r}
+fixed_year_table <- make_probability_table(
+  data = model_data,
+  model = fixed_rr_model,
+  variable = "assessment_year",
+  vcov = fixed_rr_vcov
+)
+
+fixed_year_table
+
+fixed_race_table <- make_probability_table(
+  data = model_data,
+  model = fixed_rr_model,
+  variable = "race_group",
+  vcov = fixed_rr_vcov
+)
+
+fixed_race_table
+
+fixed_ethnicity_table <- make_probability_table(
+  data = model_data,
+  model = fixed_rr_model,
+  variable = "ethnicity_group",
+  vcov = fixed_rr_vcov
+)
+
+fixed_ethnicity_table
+
+fixed_insurance_table <- make_probability_table(
+  data = model_data,
+  model = fixed_rr_model,
+  variable = "insurance_group",
+  vcov = fixed_rr_vcov
+)
+
+fixed_insurance_table
+
+fixed_coi_table <- make_probability_table(
+  data = model_data,
+  model = fixed_rr_model,
+  variable = "c5_COI_nat",
+  vcov = fixed_rr_vcov
+)
+
+fixed_coi_table
+
+fixed_clinic_table <- make_probability_table(
+  data = model_data,
+  model = fixed_rr_model,
+  variable = "clinic_anonymous",
+  vcov = fixed_rr_vcov
+)
+
+fixed_clinic_table
+```
+```{r}
+fixed_effect_probability_table <- bind_rows(
+  fixed_year_table,
+  fixed_race_table,
+  fixed_ethnicity_table,
+  fixed_insurance_table,
+  fixed_coi_table,
+  fixed_clinic_table
+)
+```
+```{r}
+fixed_effect_probability_table <- fixed_effect_probability_table %>%
+  
+  mutate(
+    
+    Variable_Type = case_when(
+      
+      Variable_Type == "assessment_year" ~
+        "Assessment Year",
+      
+      Variable_Type == "race_group" ~
+        "Race",
+      
+      Variable_Type == "ethnicity_group" ~
+        "Ethnicity",
+      
+      Variable_Type == "insurance_group" ~
+        "Insurance",
+      
+      Variable_Type == "c5_COI_nat" ~
+        "Child Opportunity Index",
+      
+      Variable_Type == "clinic_anonymous" ~
+        "Clinic",
+      
+      TRUE ~
+        Variable_Type
+    )
+  ) %>%
+  
+  select(
+    Variable_Type,
+    Variable,
+    `Unadjusted Probability (%)`,
+    `Marginal Probability (%)`,
+    `PP CI Lower`,
+    `PP CI Upper`
+  )
+
+fixed_effect_probability_table
+```
+```{r}
+random_year_table <- make_probability_table(
+  data = model_data,
+  model = random_rr_model,
+  variable = "assessment_year"
+)
+
+random_race_table <- make_probability_table(
+  data = model_data,
+  model = random_rr_model,
+  variable = "race_group"
+)
+
+random_ethnicity_table <- make_probability_table(
+  data = model_data,
+  model = random_rr_model,
+  variable = "ethnicity_group"
+)
+
+random_insurance_table <- make_probability_table(
+  data = model_data,
+  model = random_rr_model,
+  variable = "insurance_group"
+)
+
+random_coi_table <- make_probability_table(
+  data = model_data,
+  model = random_rr_model,
+  variable = "c5_COI_nat"
+)
+```
+```{r}
+random_effect_probability_table <- bind_rows(
+  random_year_table,
+  random_race_table,
+  random_ethnicity_table,
+  random_insurance_table,
+  random_coi_table
+) %>%
+  
+  mutate(
+    
+    Variable_Type = case_when(
+      
+      Variable_Type == "assessment_year" ~
+        "Assessment Year",
+      
+      Variable_Type == "race_group" ~
+        "Race",
+      
+      Variable_Type == "ethnicity_group" ~
+        "Ethnicity",
+      
+      Variable_Type == "insurance_group" ~
+        "Insurance",
+      
+      Variable_Type == "c5_COI_nat" ~
+        "Child Opportunity Index",
+      
+      TRUE ~
+        Variable_Type
+    )
+  ) %>%
+  
+  select(
+    Variable_Type,
+    Variable,
+    `Unadjusted Probability (%)`,
+    `Marginal Probability (%)`,
+    `PP CI Lower`,
+    `PP CI Upper`
+  )
+
+random_effect_probability_table
+```
+```{r}
+# ============================================================
+# ACADEMIC VS NON-ACADEMIC CLINIC
+# ============================================================
+
+academic_clinics <- c(
+  "Karabots",
+  "CHOP Campus",
+  "Cobbs Creek",
+  "South Philadelphia"
+)
+
+model_data_academic <- completion_graph_data %>%
+  
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2026,
+    
+    !is.na(complete),
+    !is.na(race_group),
+    !is.na(ethnicity_group),
+    !is.na(insurance_group),
+    
+    !is.na(c5_COI_nat),
+    c5_COI_nat != "Missing",
+    
+    !is.na(clinic_category)
+  ) %>%
+  
+  mutate(
+    
+    clinic_type = case_when(
+      clinic_category %in% academic_clinics ~
+        "Academic",
+      
+      TRUE ~
+        "Non-Academic"
+    ),
+    
+    # --------------------------------------------------------
+    # FACTORS / REFERENCE LEVELS
+    # --------------------------------------------------------
+    
+    clinic_type = factor(
+      clinic_type,
+      levels = c(
+        "Non-Academic",
+        "Academic"
+      )
+    ),
+    
+    race_group = factor(
+      race_group,
+      levels = c(
+        "White",
+        "Black",
+        "Asian",
+        "Multi Race",
+        "Other/Refused/Unknown"
+      )
+    ),
+    
+    ethnicity_group = factor(
+      ethnicity_group
+    ),
+    
+    insurance_group = factor(
+      insurance_group
+    ),
+    
+    c5_COI_nat = factor(
+      c5_COI_nat,
+      levels = c(
+        "Very High",
+        "High",
+        "Moderate",
+        "Low",
+        "Very Low"
+      )
+    ),
+    
+    assessment_year = factor(
+      assessment_year,
+      levels = 2016:2026
+    )
+  )
+```
+```{r}
+# ============================================================
+# FIXED-EFFECT MODIFIED POISSON MODEL
+# ============================================================
+
+academic_fixed_model <- glm(
+  
+  complete ~
+    assessment_year +
+    race_group +
+    ethnicity_group +
+    insurance_group +
+    c5_COI_nat +
+    clinic_type,
+  
+  data = model_data_academic,
+  
+  family = poisson(
+    link = "log"
+  )
+)
+academic_fixed_vcov <- sandwich::vcovHC(
+  academic_fixed_model,
+  type = "HC0"
+)
+
+academic_fixed_results <- lmtest::coeftest(
+  academic_fixed_model,
+  vcov. = academic_fixed_vcov
+)
+
+academic_fixed_results
+```
+```{r}
+# ============================================================
+# FUNCTION:
+# UNADJUSTED + MARGINAL PREDICTED PROBABILITY
+# ============================================================
+
+make_academic_probability_table <- function(
+    data,
+    model,
+    variable,
+    vcov
+) {
+  
+  # ----------------------------------------------------------
+  # UNADJUSTED
+  # ----------------------------------------------------------
+  
+  unadjusted <- data %>%
+    
+    filter(
+      !is.na(.data[[variable]]),
+      !is.na(complete)
+    ) %>%
+    
+    group_by(
+      Variable = .data[[variable]]
+    ) %>%
+    
+    summarise(
+      
+      `Unadjusted Probability (%)` =
+        mean(
+          complete == 1,
+          na.rm = TRUE
+        ) * 100,
+      
+      .groups = "drop"
+    ) %>%
+    
+    mutate(
+      Variable = as.character(
+        Variable
+      )
+    )
+  
+  
+  # ----------------------------------------------------------
+  # MARGINAL PREDICTED PROBABILITY
+  # ----------------------------------------------------------
+  
+  adjusted <- avg_predictions(
+    
+    model,
+    
+    variables = variable,
+    
+    vcov = vcov,
+    
+    type = "response"
+  ) %>%
+    
+    as.data.frame() %>%
+    
+    transmute(
+      
+      Variable =
+        as.character(
+          .data[[variable]]
+        ),
+      
+      `Marginal Probability (%)` =
+        estimate * 100,
+      
+      `PP CI Lower` =
+        conf.low * 100,
+      
+      `PP CI Upper` =
+        conf.high * 100
+    )
+  
+  
+  # ----------------------------------------------------------
+  # COMBINE
+  # ----------------------------------------------------------
+  
+  unadjusted %>%
+    
+    left_join(
+      adjusted,
+      by = "Variable"
+    ) %>%
+    
+    mutate(
+      
+      Variable_Type = variable,
+      
+      `Unadjusted Probability (%)` =
+        round(
+          `Unadjusted Probability (%)`,
+          2
+        ),
+      
+      `Marginal Probability (%)` =
+        round(
+          `Marginal Probability (%)`,
+          2
+        ),
+      
+      `PP CI Lower` =
+        round(
+          `PP CI Lower`,
+          2
+        ),
+      
+      `PP CI Upper` =
+        round(
+          `PP CI Upper`,
+          2
+        )
+    ) %>%
+    
+    select(
+      Variable_Type,
+      Variable,
+      `Unadjusted Probability (%)`,
+      `Marginal Probability (%)`,
+      `PP CI Lower`,
+      `PP CI Upper`
+    )
+}
+```
+
+```{r}
+academic_year_table <- make_academic_probability_table(
+  data = model_data_academic,
+  model = academic_fixed_model,
+  variable = "assessment_year",
+  vcov = academic_fixed_vcov
+)
+
+academic_race_table <- make_academic_probability_table(
+  data = model_data_academic,
+  model = academic_fixed_model,
+  variable = "race_group",
+  vcov = academic_fixed_vcov
+)
+
+academic_ethnicity_table <- make_academic_probability_table(
+  data = model_data_academic,
+  model = academic_fixed_model,
+  variable = "ethnicity_group",
+  vcov = academic_fixed_vcov
+)
+
+academic_insurance_table <- make_academic_probability_table(
+  data = model_data_academic,
+  model = academic_fixed_model,
+  variable = "insurance_group",
+  vcov = academic_fixed_vcov
+)
+
+academic_coi_table <- make_academic_probability_table(
+  data = model_data_academic,
+  model = academic_fixed_model,
+  variable = "c5_COI_nat",
+  vcov = academic_fixed_vcov
+)
+
+academic_clinic_type_table <- make_academic_probability_table(
+  data = model_data_academic,
+  model = academic_fixed_model,
+  variable = "clinic_type",
+  vcov = academic_fixed_vcov
+)
+```
+
+```{r}
+academic_fixed_probability_table <- bind_rows(
+  academic_year_table,
+  academic_race_table,
+  academic_ethnicity_table,
+  academic_insurance_table,
+  academic_coi_table,
+  academic_clinic_type_table
+)
+```
+```{r}
+academic_fixed_probability_table <- academic_fixed_probability_table %>%
+  
+  mutate(
+    
+    Variable_Type = case_when(
+      
+      Variable_Type == "assessment_year" ~
+        "Assessment Year",
+      
+      Variable_Type == "race_group" ~
+        "Race",
+      
+      Variable_Type == "ethnicity_group" ~
+        "Ethnicity",
+      
+      Variable_Type == "insurance_group" ~
+        "Insurance",
+      
+      Variable_Type == "c5_COI_nat" ~
+        "Child Opportunity Index",
+      
+      Variable_Type == "clinic_type" ~
+        "Clinic Type",
+      
+      TRUE ~
+        Variable_Type
+    )
+  )
+
+academic_fixed_probability_table
+```
+```{r}
+
+
+
+# ============================================================
+# RANDOM FOREST — CHILDHOOD VACCINATION COMPLETION
+# ============================================================
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ranger)
+library(pROC)
+
+set.seed(123)
+
+```
+```{r}
+
+# ============================================================
+# 1. PREPARE RANDOM FOREST DATA
+# ============================================================
+
+rf_data <- model_data %>%
+  transmute(
+    assessment_year = as.integer(
+      as.character(assessment_year)
+    ),
+
+    race_group,
+    ethnicity_group,
+    insurance_group,
+    c5_COI_nat,
+
+    clinic = clinic_anonymous,
+
+    # Positive class = incomplete vaccination
+    incomplete = factor(
+      if_else(complete == 0, "Incomplete", "Complete"),
+      levels = c("Complete", "Incomplete")
+    )
+  ) %>%
+  filter(
+    assessment_year >= 2016,
+    assessment_year <= 2025
+  ) %>%
+  drop_na()
+
+# Check sample size and outcomes
+cat("Total observations:", nrow(rf_data), "\n")
+
+print(table(rf_data$incomplete))
+print(prop.table(table(rf_data$incomplete)))
+
+# Check distribution by year
+rf_data %>%
+  count(assessment_year, incomplete) %>%
+  print(n = Inf)
+
+```
+```{r}
+
+# ============================================================
+# 2. TEMPORAL TRAINING AND TESTING SPLIT
+# ============================================================
+
+rf_train <- rf_data %>%
+  filter(assessment_year <= 2023)
+
+rf_test <- rf_data %>%
+  filter(assessment_year >= 2024)
+
+cat("Training N:", nrow(rf_train), "\n")
+cat("Testing N:", nrow(rf_test), "\n")
+
+# Compare outcome distribution
+prop.table(table(rf_train$incomplete))
+prop.table(table(rf_test$incomplete))
+
+# Check for predictor categories absent from training
+factor_vars <- c(
+  "race_group",
+  "ethnicity_group",
+  "insurance_group",
+  "c5_COI_nat",
+  "clinic"
+)
+
+for (v in factor_vars) {
+  unseen <- setdiff(
+    unique(as.character(rf_test[[v]])),
+    unique(as.character(rf_train[[v]]))
+  )
+
+  if (length(unseen) > 0) {
+    stop(
+      paste(
+        "Unseen categories in", v, ":",
+        paste(unseen, collapse = ", ")
+      )
+    )
+  }
+}
+
+stopifnot(
+  nrow(rf_train) > 0,
+  nrow(rf_test) > 0,
+  length(unique(rf_train$incomplete)) == 2,
+  length(unique(rf_test$incomplete)) == 2
+)
+
+```
+```{r}
+
+# ============================================================
+# 3. RANDOM FOREST CLASSIFICATION MODEL
+# ============================================================
+
+set.seed(123)
+
+rf_model <- ranger(
+  incomplete ~
+    assessment_year +
+    race_group +
+    ethnicity_group +
+    insurance_group +
+    c5_COI_nat +
+    clinic,
+
+  data = rf_train,
+
+  num.trees = 500,
+  mtry = 3,
+  min.node.size = 20,
+
+  probability = TRUE,
+  importance = "permutation",
+
+  num.threads = 4,
+  seed = 123
+)
+
+print(rf_model)
+
+# Out-of-bag Brier score
+rf_model$prediction.error
+
+```
+```{r}
+
+# ============================================================
+# 4. PREDICT INCOMPLETE VACCINATION
+# ============================================================
+
+rf_predictions <- predict(
+  rf_model,
+  data = rf_test
+)$predictions
+
+rf_test_results <- rf_test %>%
+  mutate(
+    predicted_incomplete =
+      rf_predictions[, "Incomplete"],
+
+    observed_incomplete =
+      as.integer(incomplete == "Incomplete")
+  )
+
+summary(rf_test_results$predicted_incomplete)
+
+# Aggregate predictions by assessment year
+rf_year_predictions <- rf_test_results %>%
+  group_by(assessment_year) %>%
+  summarise(
+    n = n(),
+    observed_incomplete_pct =
+      100 * mean(observed_incomplete),
+    predicted_incomplete_pct =
+      100 * mean(predicted_incomplete),
+    .groups = "drop"
+  )
+
+rf_year_predictions
+
+```
+```{r}
+
+# ============================================================
+# 5. ROC CURVE AND AUC
+# ============================================================
+
+rf_roc <- pROC::roc(
+  response = rf_test_results$observed_incomplete,
+  predictor = rf_test_results$predicted_incomplete,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+
+rf_auc <- as.numeric(pROC::auc(rf_roc))
+
+cat("Random Forest AUC:", round(rf_auc, 3), "\n")
+
+rf_roc_df <- data.frame(
+  FPR = 1 - rf_roc$specificities,
+  TPR = rf_roc$sensitivities
+)
+
+rf_roc_plot <- ggplot(
+  rf_roc_df,
+  aes(x = FPR, y = TPR)
+) +
+  geom_line(
+    color = "#235789",
+    linewidth = 1
+  ) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    color = "gray60"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Random Forest ROC Curve",
+    subtitle = paste0(
+      "AUC = ", round(rf_auc, 3)
+    ),
+    x = "1 - Specificity",
+    y = "Sensitivity"
+  ) +
+  theme_minimal()
+
+rf_roc_plot
+
+```
+```{r}
+
+# ============================================================
+# 6. CALIBRATION AND BRIER SCORE
+# ============================================================
+
+rf_brier <- mean(
+  (
+    rf_test_results$observed_incomplete -
+    rf_test_results$predicted_incomplete
+  )^2
+)
+
+cat("Brier Score:", round(rf_brier, 4), "\n")
+
+rf_calibration <- rf_test_results %>%
+  mutate(
+    decile = ntile(predicted_incomplete, 10)
+  ) %>%
+  group_by(decile) %>%
+  summarise(
+    n = n(),
+    mean_predicted = mean(predicted_incomplete),
+    observed_rate = mean(observed_incomplete),
+    .groups = "drop"
+  )
+
+rf_calibration_plot <- ggplot(
+  rf_calibration,
+  aes(
+    x = mean_predicted,
+    y = observed_rate
+  )
+) +
+  geom_point(
+    size = 2.5,
+    color = "#235789"
+  ) +
+  geom_line(
+    color = "#235789",
+    linewidth = 0.8
+  ) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  coord_equal(
+    xlim = c(0, 1),
+    ylim = c(0, 1)
+  ) +
+  labs(
+    title = "Random Forest Calibration",
+    x = "Mean predicted probability",
+    y = "Observed incomplete vaccination rate"
+  ) +
+  theme_minimal()
+
+rf_calibration_plot
+
+```
+```{r}
+
+# ============================================================
+# 7. RANDOM FOREST VARIABLE IMPORTANCE
+# ============================================================
+
+rf_importance <- data.frame(
+  Variable = names(rf_model$variable.importance),
+  Importance = as.numeric(
+    rf_model$variable.importance
+  )
+) %>%
+  arrange(desc(Importance))
+
+print(rf_importance)
+
+rf_importance_plot <- ggplot(
+  rf_importance,
+  aes(
+    x = reorder(Variable, Importance),
+    y = Importance
+  )
+) +
+  geom_col(
+    fill = "#235789",
+    width = 0.7
+  ) +
+  coord_flip() +
+  labs(
+    title = "Predictors of Incomplete Childhood Vaccination",
+    subtitle = "Random forest permutation importance",
+    x = NULL,
+    y = "Variable importance"
+  ) +
+  theme_minimal()
+
+rf_importance_plot
+
+```
+```{r}
+
+# ============================================================
+# 8. LOGISTIC REGRESSION BENCHMARK
+# ============================================================
+
+logistic_model <- glm(
+  I(incomplete == "Incomplete") ~
+    assessment_year +
+    race_group +
+    ethnicity_group +
+    insurance_group +
+    c5_COI_nat +
+    clinic,
+
+  data = rf_train,
+  family = binomial(link = "logit")
+)
+
+logistic_predictions <- predict(
+  logistic_model,
+  newdata = rf_test,
+  type = "response"
+)
+
+logistic_roc <- pROC::roc(
+  response = rf_test_results$observed_incomplete,
+  predictor = logistic_predictions,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+
+logistic_auc <- as.numeric(
+  pROC::auc(logistic_roc)
+)
+
+logistic_brier <- mean(
+  (
+    rf_test_results$observed_incomplete -
+    logistic_predictions
+  )^2
+)
+
+model_comparison <- data.frame(
+  Model = c(
+    "Logistic Regression",
+    "Random Forest"
+  ),
+
+  AUC = c(
+    logistic_auc,
+    rf_auc
+  ),
+
+  Brier_Score = c(
+    logistic_brier,
+    rf_brier
+  )
+) %>%
+  mutate(
+    across(
+      c(AUC, Brier_Score),
+      ~ round(.x, 4)
+    )
+  )
+
+model_comparison
+
+```
+```{r}
+
+# ============================================================
+# 9. RANDOM FOREST VS LOGISTIC REGRESSION ROC
+# ============================================================
+
+combined_roc <- bind_rows(
+  data.frame(
+    FPR = 1 - rf_roc$specificities,
+    TPR = rf_roc$sensitivities,
+    Model = "Random Forest"
+  ),
+
+  data.frame(
+    FPR = 1 - logistic_roc$specificities,
+    TPR = logistic_roc$sensitivities,
+    Model = "Logistic Regression"
+  )
+)
+
+combined_roc_plot <- ggplot(
+  combined_roc,
+  aes(
+    x = FPR,
+    y = TPR,
+    color = Model
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Prediction of Incomplete Vaccination",
+    subtitle = "Random Forest vs Logistic Regression",
+    x = "1 - Specificity",
+    y = "Sensitivity",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+combined_roc_plot
+
+```
+```{r}
+
+# ============================================================
+# 10. OBSERVED VS PREDICTED INCOMPLETE VACCINATION
+# ============================================================
+
+rf_year_plot_data <- rf_year_predictions %>%
+  select(
+    assessment_year,
+    observed_incomplete_pct,
+    predicted_incomplete_pct
+  ) %>%
+  pivot_longer(
+    cols = c(
+      observed_incomplete_pct,
+      predicted_incomplete_pct
+    ),
+    names_to = "Measure",
+    values_to = "Percentage"
+  ) %>%
+  mutate(
+    Measure = recode(
+      Measure,
+      observed_incomplete_pct = "Observed",
+      predicted_incomplete_pct = "Random Forest Predicted"
+    )
+  )
+
+rf_year_plot <- ggplot(
+  rf_year_plot_data,
+  aes(
+    x = assessment_year,
+    y = Percentage,
+    color = Measure,
+    group = Measure
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_x_continuous(
+    breaks = 2024:2025
+  ) +
+  labs(
+    title = "Observed vs Predicted Incomplete Vaccination",
+    subtitle = "Temporal Test Cohort: 2024–2025",
+    x = "Assessment Year",
+    y = "Incomplete Vaccination (%)",
+    color = NULL
+  ) +
+  theme_minimal()
+
+rf_year_plot
+
+```
