@@ -54,7 +54,7 @@ These findings describe associations within the study population and should not 
 | [BMIN5030_Final_Project.Rmd](BMIN5030_Final_Project.Rmd) | Source report containing the introduction, documented R code, methodology, analyses, interpretation, discussion, conclusion, and references. |
 | [BMIN5030_Final_Project.html](BMIN5030_Final_Project.html) | Rendered scientific and computational report containing the analytical outputs, tables, and visualizations. |
 | [Tables/](Tables/) | Exported aggregate statistical tables. |
-| [figures/](figures/) | Exported figures illustrating descriptive trends, regression results, and predictive model performance. |
+| [figures/](Figures/) | Exported figures illustrating descriptive trends, regression results, and predictive model performance. |
 
 ## Viewing the report and reproducibility
 
